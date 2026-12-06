@@ -166,6 +166,15 @@ code { font-family: var(--mono); font-size: .92em; background: #f1f4fa; padding:
   margin-top: 14px; padding: 11px 14px; border-radius: 10px;
   background: var(--amber-soft); border: 1px solid #f3c98b; color: #7c4a03; font-size: 13.5px; font-weight: 600;
 }
+.retry-box {
+  margin-top: 14px; padding: 10px 14px; border-radius: 10px;
+  background: #fff7ed; border: 1px dashed #f3b06b; color: #9a3d16;
+  font-size: 13px; font-weight: 600;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.retry-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.retry-box .btn-sm { padding: 5px 12px; font-size: 12px; }
+.pause-banner-warn { background: var(--red-soft); border-color: #f3b6b6; color: #991b1b; }
 .control-hint { margin-top: 12px; }
 
 /* ---------- ③ 概览 ---------- */

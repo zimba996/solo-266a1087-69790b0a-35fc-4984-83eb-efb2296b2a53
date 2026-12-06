@@ -13,17 +13,60 @@ let selectedCopies = 4;
 let busy = false;
 let notice = "";
 let lastNewTokens = new Set();
+// 等待重试的操作：网络中断/超时后保留，重试时沿用同一 op_id，
+// 目标轮固定为“点击时所见进度的下一轮”。
+let pendingOp = null;
+let opSeq = 0;
+const OP_TIMEOUT_MS = 12000;
 
 /* ---------------- API ---------------- */
+function newOpId() {
+  if (window.crypto && typeof window.crypto.randomUUID === "function") {
+    return window.crypto.randomUUID();
+  }
+  opSeq += 1;
+  return `op-${Date.now()}-${opSeq}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+class ApiError extends Error {
+  constructor(message, { status = 0, code = null, data = null, network = false } = {}) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.data = data;
+    this.network = network;
+  }
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  const { timeout = OP_TIMEOUT_MS, ...rest } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  let res;
+  try {
+    res = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...rest,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    const aborted = err && err.name === "AbortError";
+    throw new ApiError(
+      aborted ? `请求超时（${Math.round(timeout / 1000)} 秒未收到响应）` : "网络连接失败，未收到响应",
+      { network: true },
+    );
+  } finally {
+    clearTimeout(timer);
+  }
   let data = null;
   try { data = await res.json(); } catch (_) { /* 非 JSON */ }
   if (!res.ok) {
-    throw new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
+    throw new ApiError((data && data.error) || `请求失败（HTTP ${res.status}）`, {
+      status: res.status,
+      code: data && data.code ? data.code : null,
+      data,
+    });
   }
   return data;
 }
@@ -113,6 +156,7 @@ async function applySession({ fromSample = null } = {}) {
     state = data.state;
     notice = "";
     lastNewTokens = new Set();
+    dropPendingOp(); // 新会话：旧会话的待重试操作不再适用
     renderAll({ scrollRounds: false });
     if (fromSample) toast(`已载入${fromSample}并建立试跑（${state.b} 个 token）`);
   } catch (e) {
@@ -122,48 +166,166 @@ async function applySession({ fromSample = null } = {}) {
   }
 }
 
-async function doStep(pauseCard = null) {
-  if (busy || !state || state.done) return;
-  setBusy(true);
-  try {
-    const data = await api(`/api/sessions/${state.session_id}/step`, {
-      method: "POST",
-      body: JSON.stringify({ pause_card: pauseCard }),
-    });
+function dropPendingOp() {
+  pendingOp = null;
+}
+
+function pauseNotice(round, pauseCard) {
+  return pauseCard === null || pauseCard === undefined
+    ? ""
+    : `⏸ 第 ${round} 轮已按要求暂停模拟卡 ${pauseCard}：该卡本轮处理 0 个 pair；其余卡照常派发。暂停仅持续一轮，下一次「推进一轮」即恢复。`;
+}
+
+function recordOpApplied(data, pauseCard) {
+  const appliedRound = data.applied_round;
+  lastNewTokens = new Set(
+    state.rounds
+      .filter((r) => r.round === appliedRound)
+      .flatMap((r) => r.newly_completed_tokens || []),
+  );
+  notice = pauseNotice(appliedRound, data.applied_pause_card !== null && data.applied_pause_card !== undefined
+    ? data.applied_pause_card
+    : pauseCard);
+}
+
+/* 处理一次 step 响应（正常返回或 409 带状态）。 */
+function consumeStepResult(data) {
+  if (data.state) {
     state = data.state;
-    const last = state.rounds[state.rounds.length - 1];
-    lastNewTokens = new Set(last.newly_completed_tokens);
-    notice = pauseCard === null
-      ? ""
-      : `第 ${last.round} 轮已按要求暂停模拟卡 ${pauseCard}：该卡本轮处理 0 个 pair；卡 0/1/2 中其余卡照常派发。暂停仅持续一轮，下一次「推进一轮」即恢复。`;
+  }
+  const appliedPause = data.applied_pause_card === undefined ? null : data.applied_pause_card;
+  if (data.replayed) {
+    recordOpApplied(data, appliedPause);
+    notice = `刚才的${appliedPause === null ? "「推进一轮」" : `「暂停卡 ${appliedPause} 并推进」`}操作` +
+      `此前已在服务端执行（第 ${data.applied_round} 轮${appliedPause === null ? "" : `，暂停卡 ${appliedPause}`}）；` +
+      `服务端当前进度为第 ${state.round_no} 轮，已同步。`;
+    renderAll({ scrollRounds: true });
+    toast("连接恢复：确认原操作已执行，已同步当前进度", 5200);
+    return;
+  }
+  if (data.applied_round !== null && data.applied_round !== undefined) {
+    recordOpApplied(data, appliedPause);
     renderAll({ scrollRounds: true });
     if (state.done) {
       toast(`整批完成：共 ${state.round_no} 轮，输出已与单机前向核对`);
     }
+    return;
+  }
+  renderAll({ scrollRounds: true });
+}
+
+/**
+ * 发起或重试一次推进。op 固定 {opId, pauseCard, expectedRound, generation}：
+ * 重试沿用同一 op_id，目标轮始终是点击时所见进度 + 1。
+ */
+async function sendStepOp(op) {
+  const data = await api(`/api/sessions/${op.sessionId}/step`, {
+    method: "POST",
+    body: JSON.stringify({
+      op_id: op.opId,
+      pause_card: op.pauseCard,
+      expected_round: op.expectedRound,
+      generation: op.generation,
+    }),
+  });
+  return data;
+}
+
+async function runPendingStepOp() {
+  const op = pendingOp;
+  if (!op) return;
+  setBusy(true);
+  try {
+    const data = await sendStepOp(op);
+    pendingOp = null;
+    consumeStepResult(data);
   } catch (e) {
-    toast("推进失败：" + e.message, 5000);
-    if (e.message.includes("404") || e.message.includes("会话不存在")) {
-      state = null;
-      renderAll();
+    if (e instanceof ApiError && e.data && e.data.state) {
+      // 服务端已明确给出结果（失效/冲突/已完成）：同步到服务端当前状态，不再重试。
+      state = e.data.state;
+      notice = `⚠ ${e.message}`;
+      lastNewTokens = new Set();
+      pendingOp = null;
+      if (e.code === "reset") {
+        toast("试跑已被重置：迟到的操作已失效，已同步服务端进度", 5600);
+      } else if (e.code === "conflict") {
+        toast("轮次冲突：目标轮已被其他操作执行，已同步服务端进度", 5600);
+      } else if (e.code === "done") {
+        toast("整批已完成，本次操作未执行", 5600);
+      } else {
+        toast("操作未执行：" + e.message, 5600);
+      }
+    } else if (e instanceof ApiError && (e.status === 400 || e.status === 404)) {
+      // 请求本身无效或会话已过期：重试没有意义，必须重新应用配置。
+      pendingOp = null;
+      notice = `⚠ ${e.message}`;
+      lastNewTokens = new Set();
+      if (e.status === 404) {
+        state = null;
+        toast("会话已过期，请重新应用配置", 6000);
+      } else {
+        toast("操作未执行：" + e.message, 5600);
+      }
+    } else {
+      // 网络层失败：保留 pendingOp，控制条上出现“重试刚才的操作”。
+      notice = `⚠ 第 ${op.expectedRound + 1} 轮的「${op.pauseCard === null ? "推进一轮" : `暂停卡 ${op.pauseCard} 并推进`}」` +
+        `没有收到响应（${e.message}）。连接恢复后点「重试刚才的操作」，仍以点击时所见第 ${op.expectedRound} 轮为基准补做/确认。`;
+      toast("推进未确认：" + e.message, 6000);
     }
   } finally {
     setBusy(false);
   }
+  renderAll({ scrollRounds: true });
+}
+
+async function doStep(pauseCard = null) {
+  if (busy || !state) return;
+  if (pendingOp) {
+    if (pendingOp.pauseCard === pauseCard) {
+      // 再点同一个按钮 = 重试刚才未确认的操作
+      await runPendingStepOp();
+    } else {
+      const what = pendingOp.pauseCard === null ? "推进一轮" : `暂停卡 ${pendingOp.pauseCard} 并推进`;
+      toast(`还有未确认的操作（第 ${pendingOp.expectedRound + 1} 轮的「${what}」），请先用「重试刚才的操作」确认或「放弃这次操作」`, 6000);
+    }
+    return;
+  }
+  if (state.done) return;
+  pendingOp = {
+    sessionId: state.session_id,
+    opId: newOpId(),
+    pauseCard,
+    expectedRound: state.round_no,
+    generation: state.generation,
+  };
+  await runPendingStepOp();
 }
 
 async function doRunAll() {
   if (busy || !state || state.done) return;
   setBusy(true);
   try {
-    const data = await api(`/api/sessions/${state.session_id}/run`, { method: "POST" });
+    const data = await api(`/api/sessions/${state.session_id}/run`, {
+      method: "POST",
+      body: JSON.stringify({ generation: state.generation }),
+    });
     state = data.state;
     notice = "";
+    dropPendingOp();
     const last = state.rounds[state.rounds.length - 1];
-    lastNewTokens = new Set(last.newly_completed_tokens || []);
+    lastNewTokens = new Set(last ? last.newly_completed_tokens || [] : []);
     renderAll({ scrollRounds: true });
     toast(`运行完成：${state.round_no} 轮，${state.integrity.executed} 项贡献各执行一次`);
   } catch (e) {
-    toast("运行失败：" + e.message, 5000);
+    if (e instanceof ApiError && e.data && e.data.state) {
+      state = e.data.state;
+      notice = `⚠ ${e.message}`;
+      dropPendingOp();
+      renderAll({ scrollRounds: true });
+      toast("运行未执行：" + e.message, 5600);
+    } else {
+      toast("运行失败：" + e.message, 5000);
+    }
   } finally {
     setBusy(false);
   }
@@ -177,6 +339,7 @@ async function doReset() {
     state = data.state;
     notice = "";
     lastNewTokens = new Set();
+    dropPendingOp();
     renderAll({ scrollRounds: false });
     toast("已按当前配置重置进度");
   } catch (e) {
@@ -192,9 +355,19 @@ async function doVerify() {
   box.className = "verify-box";
   box.textContent = "正在重新运行不限额单机参考前向并比对…";
   try {
-    const r = await api(`/api/sessions/${state.session_id}/verify`, { method: "POST" });
+    const r = await api(`/api/sessions/${state.session_id}/verify`, {
+      method: "POST",
+      body: JSON.stringify({ generation: state.generation }),
+    });
     renderVerifyResult(r);
   } catch (e) {
+    if (e instanceof ApiError && e.data && e.data.state) {
+      state = e.data.state;
+      notice = `⚠ ${e.message}`;
+      renderAll();
+      toast("核对未执行：" + e.message, 5600);
+      return;
+    }
     box.className = "verify-box mismatch";
     box.textContent = "核对失败：" + e.message;
   }
@@ -236,8 +409,29 @@ function renderConfigSummary() {
 
 function renderPauseBanner() {
   const el = $("#pauseBanner");
-  if (notice) { el.hidden = false; el.textContent = "⏸ " + notice; }
-  else { el.hidden = true; el.textContent = ""; }
+  if (notice) {
+    el.hidden = false;
+    el.className = notice.startsWith("⚠ ") ? "pause-banner pause-banner-warn" : "pause-banner";
+    el.textContent = notice;
+  } else { el.hidden = true; el.textContent = ""; }
+  renderRetryBox();
+}
+
+function renderRetryBox() {
+  const box = $("#retryBox");
+  if (!pendingOp) {
+    box.hidden = true;
+    $("#retryText").textContent = "";
+    return;
+  }
+  const op = pendingOp;
+  const what = op.pauseCard === null ? "推进一轮" : `暂停卡 ${op.pauseCard} 并推进`;
+  box.hidden = false;
+  $("#retryText").textContent =
+    `有 1 个未确认的操作：第 ${op.expectedRound + 1} 轮的「${what}」（点击时进度为第 ${op.expectedRound} 轮）。` +
+    `连接恢复后重试会先确认它是否已执行，不会多跑一轮。`;
+  $("#retryBtn").disabled = busy;
+  $("#discardBtn").disabled = busy;
 }
 
 function renderControl() {
@@ -275,11 +469,13 @@ function renderControl() {
   $("#tokenProgressText").textContent = `${tDone} / ${tTotal}`;
 
   const finished = state.done;
-  $("#stepBtn").disabled = busy || finished;
-  ["#pause0Btn", "#pause1Btn", "#pause2Btn"].forEach((sel) => { $(sel).disabled = busy || finished; });
-  $("#runBtn").disabled = busy || finished;
+  const retryable = !!pendingOp;
+  $("#stepBtn").disabled = busy || (finished && !retryable);
+  ["#pause0Btn", "#pause1Btn", "#pause2Btn"].forEach((sel) => { $(sel).disabled = busy || (finished && !retryable); });
+  $("#runBtn").disabled = busy || finished || retryable;
   $("#resetBtn").disabled = busy || !state;
   $("#verifyBtn").disabled = busy || !state;
+  renderRetryBox();
 }
 
 function renderRouting() {
@@ -562,6 +758,16 @@ function bindEvents() {
   $("#runBtn").addEventListener("click", doRunAll);
   $("#resetBtn").addEventListener("click", doReset);
   $("#verifyBtn").addEventListener("click", doVerify);
+  $("#retryBtn").addEventListener("click", () => {
+    if (busy || !pendingOp) return;
+    runPendingStepOp();
+  });
+  $("#discardBtn").addEventListener("click", () => {
+    if (busy || !pendingOp) return;
+    pendingOp = null;
+    notice = "已放弃未确认的操作；当前进度以服务端为准。";
+    renderAll({ scrollRounds: false });
+  });
 
   $("#roundTbody").addEventListener("click", (ev) => {
     const main = ev.target.closest("[data-toggle-detail]");

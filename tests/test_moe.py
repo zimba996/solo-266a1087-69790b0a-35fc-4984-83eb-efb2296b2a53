@@ -197,6 +197,28 @@ class TestHTTPAPI(unittest.TestCase):
         import app as flask_app  # noqa: E402
         cls.app = flask_app.app
         cls.client = cls.app.test_client()
+        cls.flask_app = flask_app
+
+    def _new_session(self, caps=(4, 4, 4), copies=4):
+        meta = self.client.get("/api/meta").get_json()
+        skewed = next(s for s in meta["samples"] if s["id"] == "skewed")
+        r = self.client.post("/api/sessions", json={
+            "features": skewed["features"], "pair_caps": list(caps), "total_copies": copies,
+        })
+        self.assertEqual(r.status_code, 200, r.data.decode())
+        return r.get_json()["state"]
+
+    def _step(self, sid, *, op_id=None, expected=None, pause=None, gen=None):
+        body = {}
+        if op_id is not None:
+            body["op_id"] = op_id
+        if expected is not None:
+            body["expected_round"] = expected
+        if pause is not None:
+            body["pause_card"] = pause
+        if gen is not None:
+            body["generation"] = gen
+        return self.client.post(f"/api/sessions/{sid}/step", json=body)
 
     def test_health_meta_page_static(self):
         self.assertEqual(self.client.get("/api/health").status_code, 200)
@@ -278,6 +300,192 @@ class TestHTTPAPI(unittest.TestCase):
         self.client.post(f"/api/sessions/{sid}/run")
         r = self.client.post(f"/api/sessions/{sid}/step", json={})
         self.assertEqual(r.status_code, 409)
+
+
+class TestIdempotentStep(unittest.TestCase):
+    """丢响应重试、轮次冲突、重置后迟到请求、每轮入账一次。"""
+
+    def setUp(self):
+        import app as flask_app  # noqa: E402
+        self.app = flask_app.app
+        self.client = self.app.test_client()
+        self.flask_app = flask_app
+
+    def _sid(self, sample="mini", caps=(3, 3, 3), copies=4):
+        st = self.client.post("/api/sessions", json={
+            "sample_id": sample, "pair_caps": list(caps), "total_copies": copies,
+        }).get_json()["state"]
+        return st["session_id"], st
+
+    def _step(self, sid, **body):
+        return self.client.post(f"/api/sessions/{sid}/step", json=body)
+
+    def test_retry_after_lost_response_executes_once(self):
+        """同一 op_id 重发：第一次真正推进，第二次只重放，不会多跑一轮。"""
+        sid, st = self._sid()
+        gen = st["generation"]
+        body = dict(op_id="op-lost-1", pause_card=0, expected_round=0, generation=gen)
+        r1 = self._step(sid, **body)
+        self.assertEqual(r1.status_code, 200, r1.data.decode())
+        d1 = r1.get_json()
+        self.assertEqual(d1["applied_round"], 1)
+        self.assertFalse(d1["replayed"])
+        self.assertEqual(d1["state"]["round_no"], 1)
+
+        # 客户端没收到响应 -> 重试同一操作
+        r2 = self._step(sid, **body)
+        self.assertEqual(r2.status_code, 200, r2.data.decode())
+        d2 = r2.get_json()
+        self.assertTrue(d2["replayed"])
+        self.assertEqual(d2["applied_round"], 1)
+        self.assertEqual(d2["applied_pause_card"], 0)
+        self.assertEqual(d2["state"]["round_no"], 1)  # 没有多跑一轮
+        self.assertEqual(d2["state"]["rounds"][-1]["cards"][0]["processed"], 0)
+        self.assertEqual(d2["state"]["integrity"]["executed"], len(d2["state"]["rounds"][-1]["cards"][0]["tasks"]) +
+                         sum(len(c["tasks"]) for c in d2["state"]["rounds"][-1]["cards"][1:]))
+
+    def test_retry_after_other_client_advanced(self):
+        """原操作其实已执行（来自另一客户端），重试时确认并回报当时的轮次/暂停卡。"""
+        sid, st = self._sid()
+        gen = st["generation"]
+        # 另一客户端的正常推进占了第 1 轮
+        r_other = self._step(sid, pause_card=None, expected_round=0, generation=gen)
+        self.assertEqual(r_other.status_code, 200)
+        # 本客户端重试自己“暂停卡 1”的原操作：目标轮 1 已被占用 -> 冲突
+        r = self._step(sid, op_id="op-mine-1", pause_card=1, expected_round=0, generation=gen)
+        self.assertEqual(r.status_code, 409)
+        d = r.get_json()
+        self.assertEqual(d["code"], "conflict")
+        self.assertEqual(d["target_round"], 1)
+        self.assertEqual(d["state"]["round_no"], 1)
+
+        # 同一 op_id 此前已在服务端执行过（相同操作出现在 ops 日志）：重放
+        self.flask_app.SESSIONS[sid]["ops"]["op-prior"] = {
+            "target_round": 1, "pause_card": 0, "round": 1, "generation": gen,
+        }
+        r2 = self._step(sid, op_id="op-prior", pause_card=0, expected_round=0, generation=gen)
+        self.assertEqual(r2.status_code, 200)
+        d2 = r2.get_json()
+        self.assertTrue(d2["replayed"])
+        self.assertEqual(d2["applied_round"], 1)
+        self.assertEqual(d2["applied_pause_card"], 0)
+        self.assertEqual(d2["state"]["round_no"], 1)
+
+    def test_retry_confirms_original_after_later_rounds_by_other_client(self):
+        """原操作已执行且其他客户端又推进了后续轮次：仍回报当时轮次并同步当前进度。"""
+        sid, st = self._sid(sample="skewed", caps=(4, 4, 4))
+        gen = st["generation"]
+        body = {"op_id": "op-lost-then-advanced", "pause_card": 0,
+                "expected_round": 0, "generation": gen}
+        d1 = self._step(sid, **body).get_json()
+        self.assertEqual(d1["applied_round"], 1)
+        # 另一客户端随后又推进两轮
+        for exp in (1, 2):
+            r = self._step(sid, op_id=f"other-{exp}", expected_round=exp, generation=gen)
+            self.assertEqual(r.status_code, 200)
+        # 本客户端现在才重试旧操作
+        d2 = self._step(sid, **body).get_json()
+        self.assertTrue(d2["replayed"])
+        self.assertEqual(d2["applied_round"], 1)
+        self.assertEqual(d2["applied_pause_card"], 0)
+        self.assertEqual(d2["state"]["round_no"], 3)  # 同步到当前进度
+        self.assertEqual(d2["state"]["rounds"][0]["cards"][0]["processed"], 0)
+        self.assertTrue(d2["state"]["integrity"]["no_duplicate"])
+
+    def test_target_round_not_yet_run_is_applied_once(self):
+        """原操作尚未执行（目标轮空闲）时补做一次，不是简单跳过。"""
+        sid, st = self._sid(sample="skewed", caps=(4, 4, 4))
+        gen = st["generation"]
+        # 先正常推进一轮
+        first = self._step(sid, pause_card=None, expected_round=0, generation=gen).get_json()
+        self.assertEqual(first["state"]["round_no"], 1)
+        # 客户端以为自己在第 1 轮发起了“暂停卡 0”，但请求迟到；目标轮 2 未被占用 -> 补做
+        r = self._step(sid, op_id="op-late-2", pause_card=0, expected_round=1, generation=gen)
+        self.assertEqual(r.status_code, 200, r.data.decode())
+        d = r.get_json()
+        self.assertFalse(d["replayed"])
+        self.assertEqual(d["applied_round"], 2)
+        self.assertEqual(d["state"]["rounds"][-1]["round"], 2)
+        self.assertEqual(d["state"]["rounds"][-1]["cards"][0]["processed"], 0)
+        # 再重试同一 op_id：不重复推进
+        r2 = self._step(sid, op_id="op-late-2", pause_card=0, expected_round=1, generation=gen)
+        d2 = r2.get_json()
+        self.assertTrue(d2["replayed"])
+        self.assertEqual(d2["state"]["round_no"], 2)
+
+    def test_late_request_after_reset_is_rejected(self):
+        """重置后到达的旧代次请求：失效并返回当前状态，不推进已清零的试跑。"""
+        sid, st = self._sid()
+        gen = st["generation"]
+        reset = self.client.post(f"/api/sessions/{sid}/reset")
+        self.assertEqual(reset.status_code, 200)
+        st2 = reset.get_json()["state"]
+        self.assertEqual(st2["generation"], gen + 1)
+        self.assertEqual(st2["round_no"], 0)
+        # 旧代次请求（假设它在重置前点击、重置后才到达）
+        r = self._step(sid, op_id="op-before-reset", pause_card=2, expected_round=0, generation=gen)
+        self.assertEqual(r.status_code, 409)
+        d = r.get_json()
+        self.assertEqual(d["code"], "reset")
+        self.assertEqual(d["state"]["round_no"], 0)
+        self.assertEqual(d["state"]["generation"], gen + 1)
+        # 状态确实没有推进
+        self.assertEqual(self.client.get(f"/api/sessions/{sid}").get_json()["state"]["round_no"], 0)
+        # 新代次重试同一 op_id 正常执行
+        r2 = self._step(sid, op_id="op-before-reset", pause_card=2, expected_round=0, generation=gen + 1)
+        self.assertEqual(r2.status_code, 200, r2.data.decode())
+        self.assertEqual(r2.get_json()["state"]["round_no"], 1)
+        self.assertEqual(r2.get_json()["state"]["rounds"][-1]["cards"][2]["processed"], 0)
+
+    def test_run_occupies_rounds_for_conflict_detection(self):
+        sid, st = self._sid()
+        gen = st["generation"]
+        r = self.client.post(f"/api/sessions/{sid}/run", json={"generation": gen})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["state"]["done"])
+        # 点击时在第 0 轮，目标轮 1 已被 run 执行 -> 冲突（而不是 200 多跑）
+        r2 = self._step(sid, op_id="op-after-run", pause_card=0, expected_round=0, generation=gen)
+        self.assertEqual(r2.status_code, 409)
+        d = r2.get_json()
+        self.assertEqual(d["code"], "conflict")
+        self.assertEqual(d["target_round"], 1)
+        self.assertTrue(d["state"]["done"])
+
+    def test_repeated_steps_credit_each_task_once(self):
+        """多轮 + 暂停 + 重试混跑：每轮贡献与各卡处理量按实际派发入账，每项只记一次。"""
+        sid, st = self._sid(sample="skewed", caps=(4, 4, 4))
+        gen = st["generation"]
+        ops = 0
+        while True:
+            cur = self.client.get(f"/api/sessions/{sid}").get_json()["state"]
+            if cur["done"]:
+                break
+            ops += 1
+            op_id = f"op-seq-{ops}"
+            pause = 0 if ops == 2 else None
+            body = dict(op_id=op_id, pause_card=pause, expected_round=cur["round_no"], generation=gen)
+            d = self._step(sid, **body).get_json()
+            # 同一个操作被重复发送两次，第二次必须重放而非再跑一轮
+            d2 = self._step(sid, **body).get_json()
+            self.assertTrue(d2["replayed"])
+            self.assertEqual(d2["state"]["round_no"], d["state"]["round_no"])
+            if ops > 12:
+                self.fail("推进次数异常")
+        final = self.client.get(f"/api/sessions/{sid}").get_json()["state"]
+        self.assertTrue(final["done"])
+        ig = final["integrity"]
+        self.assertTrue(ig["all_once"])
+        self.assertEqual(ig["executed"], 48)
+        self.assertEqual(ig["unique_executed"], 48)
+        self.assertEqual(sum(final["card_totals"]), 48)
+        for r in final["rounds"]:
+            self.assertEqual(r["processed"], sum(c["processed"] for c in r["cards"]))
+            self.assertEqual(r["processed"], sum(len(c["tasks"]) for c in r["cards"]))
+        # 暂停卡那一轮确实是 0 且没有被重复计入
+        paused_rounds = [r for r in final["rounds"] if r["paused_card"] == 0]
+        self.assertEqual(len(paused_rounds), 1)
+        self.assertEqual(paused_rounds[0]["cards"][0]["processed"], 0)
+        self.assertLess(final["final_diff"], 1e-9)
 
 
 if __name__ == "__main__":

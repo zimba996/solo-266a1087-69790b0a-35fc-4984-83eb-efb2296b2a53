@@ -194,7 +194,101 @@ def main() -> int:
     check("未知会话返回 404", resp.status_code == 404)
 
     # ------------------------------------------------------------------ E
-    hr("E. 结果汇总")
+    hr("E. 单轮推进幂等协议：丢响应重试 / 轮次冲突 / 重置后迟到请求")
+
+    resp = client.post("/api/sessions", json={
+        "features": skewed, "pair_caps": caps, "total_copies": 4})
+    sid = resp.get_json()["state"]["session_id"]
+    gen = resp.get_json()["state"]["generation"]
+
+    # E1: 响应丢失后重试同一 op_id -> 只执行一次
+    body = {"op_id": "e2e-lost-1", "pause_card": 0, "expected_round": 0, "generation": gen}
+    r1 = client.post(f"/api/sessions/{sid}/step", json=body)
+    d1 = r1.get_json()
+    check("E1 首次请求真正推进到第 1 轮", r1.status_code == 200
+          and d1["applied_round"] == 1 and not d1["replayed"])
+    r2 = client.post(f"/api/sessions/{sid}/step", json=body)  # “重试”
+    d2 = r2.get_json()
+    check("E1 重试只重放、不再多跑一轮", r2.status_code == 200 and d2["replayed"]
+          and d2["applied_round"] == 1 and d2["state"]["round_no"] == 1,
+          f"replayed={d2['replayed']}, round={d2['state']['round_no']}")
+    check("E1 重放回报当时的轮次与暂停卡",
+          d2["applied_round"] == 1 and d2["applied_pause_card"] == 0)
+    check("E1 原轮次入账一次：卡0处理 0，其余卡任务数与各项记录一致",
+          d2["state"]["rounds"][0]["cards"][0]["processed"] == 0
+          and d2["state"]["rounds"][0]["processed"]
+          == sum(len(c["tasks"]) for c in d2["state"]["rounds"][0]["cards"]))
+
+    # E2: 目标轮未执行（请求未到达）-> 恢复后补做一次
+    cur = client.get(f"/api/sessions/{sid}").get_json()["state"]
+    body2 = {"op_id": "e2e-late-2", "pause_card": 1, "expected_round": cur["round_no"],
+             "generation": gen}
+    r3 = client.post(f"/api/sessions/{sid}/step", json=body2)
+    d3 = r3.get_json()
+    check("E2 目标轮空闲时补做原操作一次", r3.status_code == 200 and not d3["replayed"]
+          and d3["applied_round"] == d3["target_round"],
+          f"applied={d3['applied_round']}, target={d3['target_round']}")
+    check("E2 补做的轮次按原暂停卡执行", d3["state"]["rounds"][-1]["cards"][1]["processed"] == 0)
+
+    # E3: 目标轮被另一操作占用 -> 冲突并同步进度
+    op_client = flask_app.app.test_client()
+    r_other = op_client.post(f"/api/sessions/{sid}/step", json={
+        "op_id": "e2e-other", "pause_card": None, "expected_round": cur["round_no"] + 1,
+        "generation": gen})
+    check("E3 另一客户端推进下一轮成功", r_other.status_code == 200)
+    r4 = client.post(f"/api/sessions/{sid}/step", json={
+        "op_id": "e2e-conflict", "pause_card": 2, "expected_round": cur["round_no"] + 1,
+        "generation": gen})
+    d4 = r4.get_json()
+    check("E3 目标轮被占 -> 409 conflict", r4.status_code == 409 and d4["code"] == "conflict",
+          d4.get("error", ""))
+    check("E3 冲突响应携带服务端当前状态", d4["state"]["round_no"] == cur["round_no"] + 2)
+
+    # E4: 重置后迟到的旧代次请求 -> 失效，不推进
+    reset = client.post(f"/api/sessions/{sid}/reset")
+    gen2 = reset.get_json()["state"]["generation"]
+    r5 = client.post(f"/api/sessions/{sid}/step", json={
+        "op_id": "e2e-before-reset", "pause_card": 0, "expected_round": 0, "generation": gen})
+    d5 = r5.get_json()
+    check("E4 重置后迟到请求 409 reset", r5.status_code == 409 and d5["code"] == "reset",
+          d5.get("error", ""))
+    check("E4 已清零的试跑没有被推进", d5["state"]["round_no"] == 0
+          and client.get(f"/api/sessions/{sid}").get_json()["state"]["round_no"] == 0)
+    check("E4 重置后新代次可正常推进", client.post(f"/api/sessions/{sid}/step", json={
+        "op_id": "e2e-after-reset", "pause_card": 0, "expected_round": 0,
+        "generation": gen2}).get_json()["state"]["round_no"] == 1)
+
+    # E5: 连续“推进 + 每次重发两次”混跑，入账仍每项一次
+    resp = client.post("/api/sessions", json={
+        "features": skewed, "pair_caps": caps, "total_copies": 4})
+    sid2 = resp.get_json()["state"]["session_id"]
+    gen3 = resp.get_json()["state"]["generation"]
+    seq = 0
+    while not client.get(f"/api/sessions/{sid2}").get_json()["state"]["done"]:
+        st = client.get(f"/api/sessions/{sid2}").get_json()["state"]
+        seq += 1
+        payload = {"op_id": f"e2e-seq-{seq}", "pause_card": 0 if seq == 2 else None,
+                   "expected_round": st["round_no"], "generation": gen3}
+        a = client.post(f"/api/sessions/{sid2}/step", json=payload).get_json()
+        b = client.post(f"/api/sessions/{sid2}/step", json=payload).get_json()
+        assert b["replayed"] and b["state"]["round_no"] == a["state"]["round_no"]
+        assert seq <= 12, "推进次数异常"
+    final = client.get(f"/api/sessions/{sid2}").get_json()["state"]
+    check("E5 混跑完成且每项贡献恰好一次",
+          final["integrity"]["all_once"]
+          and final["integrity"]["executed"] == final["integrity"]["unique_executed"] == 48,
+          str(final["integrity"]))
+    check("E5 各卡累计 = 48，且每轮 processed 与任务明细一致",
+          sum(final["card_totals"]) == 48
+          and all(r["processed"] == sum(len(c["tasks"]) for c in r["cards"])
+                  for r in final["rounds"]))
+    check("E5 暂停轮只出现一次且为 0", [r["paused_card"] for r in final["rounds"]].count(0) == 1
+          and next(r for r in final["rounds"] if r["paused_card"] == 0)["cards"][0]["processed"] == 0)
+    check("E5 最终仍与单机前向一致", final["final_diff"] < 1e-10,
+          f"max|Δy|={final['final_diff']:.3e}")
+
+    # ------------------------------------------------------------------ F
+    hr("F. 结果汇总")
     passed = sum(1 for _, ok, _ in CHECKS if ok)
     failed = len(CHECKS) - passed
     print(f"检查项：{passed} 通过 / {failed} 失败（共 {len(CHECKS)} 项）")

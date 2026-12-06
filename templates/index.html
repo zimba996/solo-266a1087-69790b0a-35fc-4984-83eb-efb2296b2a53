@@ -127,8 +127,15 @@
       <button id="runBtn" class="btn btn-success" type="button">⏩ 运行至完成</button>
       <button id="resetBtn" class="btn btn-ghost" type="button">↺ 重置进度</button>
     </div>
+    <div id="retryBox" class="retry-box" hidden>
+      <span id="retryText"></span>
+      <div class="retry-actions">
+        <button id="retryBtn" class="btn btn-warn btn-sm" type="button">↻ 重试刚才的操作</button>
+        <button id="discardBtn" class="btn btn-ghost btn-sm" type="button">放弃这次操作</button>
+      </div>
+    </div>
     <div id="pauseBanner" class="pause-banner" hidden></div>
-    <p class="hint control-hint">“暂停卡 X 并推进”只让卡 X 在<b>这一轮</b>处理 0 个任务，其余卡照常；恢复后调度器只派发尚未完成的贡献，已算结果不重算。</p>
+    <p class="hint control-hint">“暂停卡 X 并推进”只让卡 X 在<b>这一轮</b>处理 0 个任务，其余卡照常；恢复后调度器只派发尚未完成的贡献，已算结果不重算。若推进没收到响应，用「重试刚才的操作」先确认原操作是否已执行，不会多跑一轮。</p>
   </section>
 
   <!-- ③ 概览三栏 -->
@@ -220,6 +227,7 @@
         <li>总份数 C∈{4,5,6} 满足：4 专家各 ≥1 份、每卡 ≤2 份、同卡不重复同一专家。规划器枚举全部合法方案，按路由负载与各卡 cap 做“任务水位填充”代理评分，选瓶颈轮数最小的方案（平局确定性排序）。</li>
         <li>某专家有多份副本时，其 pair 任务在建会话时均衡归属到具体卡；每轮每张卡最多处理 cap 个任务，卡内按驻留专家轮转公平取任务。</li>
         <li>暂停仅作用于指定卡的一个轮次；任务留在该卡队列，恢复后继续。任务 id 全局唯一，执行一次、入账一次。</li>
+        <li>每次推进带 <code>op_id</code> 与点击时的 <code>expected_round</code>；丢响应后重试同一操作只会补做一次或确认已执行，目标轮被占用返回冲突，重置后的迟到请求直接失效——三种情况都会同步服务端当前进度。</li>
       </ul>
       <h3>如何运行</h3>
       <ul>
